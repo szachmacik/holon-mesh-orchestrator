@@ -41,6 +41,11 @@ const KAIROS_CONSTANTS = {
   PENTECOST: 50, JUBILEE: 50, FORGIVENESS: 490, ABUNDANCE: 153,
 };
 
+// Cost and security guardrails: recurring probes/scheduler are opt-in.
+const KAIROS_ENABLED = process.env.KAIROS_ENABLED === 'true';
+const MESH_PROBES_ENABLED = process.env.MESH_PROBES_ENABLED === 'true';
+const KAIROS_ADMIN_TOKEN = process.env.KAIROS_ADMIN_TOKEN || '';
+
 function createKairosTask(config) {
   return {
     name: config.name, url: config.url,
@@ -96,6 +101,7 @@ function kairosPersist() {
 }
 
 function kairosLoad() {
+  if (!KAIROS_ENABLED) return;
   try {
     if (existsSync(KAIROS_PERSIST_PATH)) {
       const data = JSON.parse(readFileSync(KAIROS_PERSIST_PATH, 'utf8'));
@@ -199,6 +205,7 @@ async function kairosTick(name) {
 }
 
 function kairosAdd(config) {
+  if (!KAIROS_ENABLED) return { ok: false, disabled: true, reason: 'Set KAIROS_ENABLED=true to enable recurring tasks' };
   if (kairosTasks.has(config.name)) { kairosStop(config.name); }
   const state = createKairosTask(config);
   kairosTasks.set(config.name, state);
@@ -587,11 +594,16 @@ async function probeNodes() {
   }
 }
 
-// Probe every 60 seconds
-setInterval(probeNodes, 60000);
-probeNodes(); // Initial probe
+// Probing can generate recurring requests; keep disabled unless explicitly enabled.
+if (MESH_PROBES_ENABLED) {
+  setInterval(probeNodes, 60000);
+  probeNodes(); // Initial probe
+} else {
+  console.log('[MESH] Automatic probes disabled (set MESH_PROBES_ENABLED=true to enable)');
+}
 
 // ── KAIR.OS: Register all mesh nodes as scheduled health tasks ────────────────
+if (KAIROS_ENABLED) {
 kairosLoad();
 setTimeout(() => {
   if (kairosTasks.size === 0) {
@@ -611,6 +623,9 @@ setTimeout(() => {
     console.log(`[KAIR.OS] Auto-registered ${batch.length} mesh nodes as scheduled tasks`);
   }
 }, 2000);
+} else {
+  console.log('[KAIR.OS] Scheduler disabled (set KAIROS_ENABLED=true to enable)');
+}
 
 // ── KAIR.OS HTTP Endpoints ──────────────────────────────────────────────────────
 const kairosRoutes = {
@@ -631,6 +646,19 @@ const kairosRoutes = {
     res.writeHead(200); res.end(JSON.stringify(all, null, 2));
   },
 };
+
+// Require a dedicated admin token for scheduler mutations.
+function requireKairosAdmin(req, res) {
+  if (!KAIROS_ADMIN_TOKEN) {
+    res.writeHead(503); res.end(JSON.stringify({ error: 'KAIROS_ADMIN_TOKEN is not configured' }));
+    return false;
+  }
+  if (req.headers.authorization !== `Bearer ${KAIROS_ADMIN_TOKEN}`) {
+    res.writeHead(401); res.end(JSON.stringify({ error: 'Unauthorized' }));
+    return false;
+  }
+  return true;
+}
 
 // Inject KAIR.OS routes into existing HTTP server
 const _originalHandler = server.listeners('request')[0];
@@ -658,10 +686,12 @@ server.on('request', (req, res) => {
     res.writeHead(200); res.end(JSON.stringify(state ? state.history : [])); return;
   }
   if (url.pathname.startsWith('/kairos/stop/') && req.method === 'POST') {
+    if (!requireKairosAdmin(req, res)) return;
     const name = url.pathname.slice(13);
     res.writeHead(200); res.end(JSON.stringify(kairosStop(name))); return;
   }
   if (url.pathname === '/kairos/add' && req.method === 'POST') {
+    if (!requireKairosAdmin(req, res)) return;
     let body = ''; req.on('data', d => body += d);
     req.on('end', () => {
       try { const config = JSON.parse(body); res.writeHead(200); res.end(JSON.stringify(kairosAdd(config))); }
@@ -669,6 +699,7 @@ server.on('request', (req, res) => {
     }); return;
   }
   if (url.pathname === '/kairos/bulk-add' && req.method === 'POST') {
+    if (!requireKairosAdmin(req, res)) return;
     let body = ''; req.on('data', d => body += d);
     req.on('end', () => {
       try {
