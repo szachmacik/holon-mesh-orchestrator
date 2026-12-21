@@ -34,6 +34,7 @@ const { WebSocketServer } = require("ws");
 const { createClient } = require("@supabase/supabase-js");
 const { readFileSync, writeFileSync, existsSync } = require("fs");
 const https = require("https");
+const crypto = require("crypto");
 
 // ── KAIR.OS Native Scheduler (zero external deps) ──────────────────────────────
 const KAIROS_CONSTANTS = {
@@ -252,6 +253,34 @@ const PORT = process.env.PORT || 3001;
 const SUPABASE_URL = process.env.SUPABASE_URL || "https://zqlfxakzqkzxoqhzpgqh.supabase.co";
 const SUPABASE_KEY = process.env.SUPABASE_KEY || "";
 const CORS_ORIGIN = process.env.CORS_ORIGIN || "*";
+const MESH_API_TOKEN = process.env.MESH_API_TOKEN || "";
+const MAX_REQUEST_BYTES = 64 * 1024;
+function tokenMatches(candidate) {
+  if (!MESH_API_TOKEN || typeof candidate !== "string") return false;
+  const expected = Buffer.from(MESH_API_TOKEN);
+  const supplied = Buffer.from(candidate);
+  return expected.length === supplied.length && crypto.timingSafeEqual(expected, supplied);
+}
+function authorizeHttp(req, res) {
+  if (!MESH_API_TOKEN) { res.writeHead(503); res.end(JSON.stringify({ error: "MESH_API_TOKEN is not configured" })); return false; }
+  const header = req.headers.authorization || "";
+  if (!tokenMatches(header.replace(/^Bearer\s+/i, ""))) { res.writeHead(401); res.end(JSON.stringify({ error: "Unauthorized" })); return false; }
+  return true;
+}
+function readJsonBody(req, res, callback) {
+  let body = "";
+  req.on("data", chunk => {
+    body += chunk;
+    if (Buffer.byteLength(body, "utf8") > MAX_REQUEST_BYTES) {
+      res.writeHead(413); res.end(JSON.stringify({ error: "Request body too large" })); req.destroy();
+    }
+  });
+  req.on("end", () => {
+    if (res.writableEnded) return;
+    try { callback(JSON.parse(body || "{}")); }
+    catch { res.writeHead(400); res.end(JSON.stringify({ error: "Invalid JSON payload" })); }
+  });
+}
 
 const supabase = SUPABASE_KEY ? createClient(SUPABASE_URL, SUPABASE_KEY) : null;
 
@@ -454,36 +483,30 @@ const server = http.createServer((req, res) => {
 
   // Send signal
   if (url.pathname === "/api/mesh/signal" && req.method === "POST") {
-    let body = "";
-    req.on("data", d => body += d);
-    req.on("end", () => {
-      try {
-        const signal = JSON.parse(body);
-        const result = routeSignal(signal);
-        res.writeHead(200);
-        res.end(JSON.stringify({ ok: true, ...result }));
-      } catch (e) {
-        res.writeHead(400);
-        res.end(JSON.stringify({ error: "Invalid signal payload" }));
+    if (!authorizeHttp(req, res)) return;
+    readJsonBody(req, res, signal => {
+      if (!signal || typeof signal !== "object" || Array.isArray(signal) || typeof signal.sourceId !== "string" || typeof signal.routing !== "string") {
+        res.writeHead(400); res.end(JSON.stringify({ error: "Invalid signal payload" })); return;
       }
+      const result = routeSignal(signal);
+      res.writeHead(200); res.end(JSON.stringify({ ok: true, ...result }));
     });
     return;
   }
 
   // Broadcast
   if (url.pathname === "/api/mesh/broadcast" && req.method === "POST") {
-    let body = "";
-    req.on("data", d => body += d);
-    req.on("end", () => {
-      try {
-        const { sourceId = "orchestrator", payload, type = "BROADCAST" } = JSON.parse(body);
-        const result = routeSignal({ sourceId, routing: "BROADCAST", type, payload, id: `bc-${Date.now()}` });
-        res.writeHead(200);
-        res.end(JSON.stringify({ ok: true, ...result }));
-      } catch (e) {
-        res.writeHead(400);
-        res.end(JSON.stringify({ error: "Invalid broadcast payload" }));
+    if (!authorizeHttp(req, res)) return;
+    readJsonBody(req, res, input => {
+      if (!input || typeof input !== "object" || Array.isArray(input)) {
+        res.writeHead(400); res.end(JSON.stringify({ error: "Invalid broadcast payload" })); return;
       }
+      const { sourceId = "orchestrator", payload, type = "BROADCAST" } = input;
+      if (typeof sourceId !== "string" || typeof type !== "string") {
+        res.writeHead(400); res.end(JSON.stringify({ error: "Invalid broadcast payload" })); return;
+      }
+      const result = routeSignal({ sourceId, routing: "BROADCAST", type, payload, id: `bc-${Date.now()}` });
+      res.writeHead(200); res.end(JSON.stringify({ ok: true, ...result }));
     });
     return;
   }
@@ -504,6 +527,8 @@ wss.on("connection", (ws, req) => {
 
       switch (msg.type) {
         case "REGISTER": {
+          if (!MESH_API_TOKEN || !tokenMatches(msg.token)) { ws.close(1008, "Unauthorized node registration"); return; }
+          if (typeof msg.nodeId !== "string" || !/^[a-zA-Z0-9._-]{1,80}$/.test(msg.nodeId)) { ws.close(1008, "Invalid node id"); return; }
           nodeId = msg.nodeId;
           const existing = meshNodes.get(nodeId) || {};
           meshNodes.set(nodeId, {
