@@ -551,6 +551,8 @@ wss.on("connection", (ws, req) => {
   ws.on("close", () => {
     if (nodeId && meshNodes.has(nodeId)) {
       const node = meshNodes.get(nodeId);
+      // A newer connection may already have re-registered this node; leave it alone.
+      if (node.ws !== ws) return;
       node.status = "offline";
       node.ws = null;
       meshNodes.set(nodeId, node);
