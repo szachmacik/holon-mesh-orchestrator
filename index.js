@@ -30,6 +30,7 @@
  */
 
 const http = require("http");
+const crypto = require("crypto");
 const { WebSocketServer } = require("ws");
 const { createClient } = require("@supabase/supabase-js");
 const { readFileSync, writeFileSync, existsSync } = require("fs");
@@ -252,6 +253,15 @@ const PORT = process.env.PORT || 3001;
 const SUPABASE_URL = process.env.SUPABASE_URL || "https://zqlfxakzqkzxoqhzpgqh.supabase.co";
 const SUPABASE_KEY = process.env.SUPABASE_KEY || "";
 const CORS_ORIGIN = process.env.CORS_ORIGIN || "*";
+const MESH_TOKEN = process.env.MESH_TOKEN;  // Required: gates signal/broadcast POSTs and node REGISTER
+
+// Compare SHA-256 digests so timingSafeEqual always gets equal-length buffers.
+function meshTokenMatches(provided) {
+  if (!MESH_TOKEN || typeof provided !== "string") return false;
+  const a = crypto.createHash("sha256").update(provided).digest();
+  const b = crypto.createHash("sha256").update(MESH_TOKEN).digest();
+  return crypto.timingSafeEqual(a, b);
+}
 
 const supabase = SUPABASE_KEY ? createClient(SUPABASE_URL, SUPABASE_KEY) : null;
 
@@ -402,6 +412,21 @@ function routeSignal(signal) {
   return { delivered, logEntry };
 }
 
+// Bearer-token check for mutating mesh endpoints. Fails closed (503) when MESH_TOKEN is unset.
+function requireMeshAuth(req, res) {
+  if (!MESH_TOKEN) {
+    res.writeHead(503); res.end(JSON.stringify({ error: "MESH_TOKEN is not configured" }));
+    return false;
+  }
+  const header = req.headers.authorization || "";
+  const provided = header.startsWith("Bearer ") ? header.slice(7) : "";
+  if (!meshTokenMatches(provided)) {
+    res.writeHead(401); res.end(JSON.stringify({ error: "Unauthorized" }));
+    return false;
+  }
+  return true;
+}
+
 // ── HTTP Server ────────────────────────────────────────────────────────────────
 const server = http.createServer((req, res) => {
   res.setHeader("Access-Control-Allow-Origin", CORS_ORIGIN);
@@ -454,6 +479,7 @@ const server = http.createServer((req, res) => {
 
   // Send signal
   if (url.pathname === "/api/mesh/signal" && req.method === "POST") {
+    if (!requireMeshAuth(req, res)) return;
     let body = "";
     req.on("data", d => body += d);
     req.on("end", () => {
@@ -472,6 +498,7 @@ const server = http.createServer((req, res) => {
 
   // Broadcast
   if (url.pathname === "/api/mesh/broadcast" && req.method === "POST") {
+    if (!requireMeshAuth(req, res)) return;
     let body = "";
     req.on("data", d => body += d);
     req.on("end", () => {
@@ -497,6 +524,7 @@ const wss = new WebSocketServer({ server, path: "/ws" });
 
 wss.on("connection", (ws, req) => {
   let nodeId = null;
+  let registered = false;  // Only a socket that passed REGISTER may send HEARTBEAT or SIGNAL
 
   ws.on("message", (data) => {
     try {
@@ -504,7 +532,14 @@ wss.on("connection", (ws, req) => {
 
       switch (msg.type) {
         case "REGISTER": {
+          if (!meshTokenMatches(msg.token)) {
+            console.warn(`[MESH] Rejected REGISTER (${msg.nodeId ?? "no nodeId"}): unauthorized`);
+            ws.send(JSON.stringify({ type: "ERROR", error: "unauthorized" }));
+            ws.close(4401, "unauthorized");
+            break;
+          }
           nodeId = msg.nodeId;
+          registered = true;
           const existing = meshNodes.get(nodeId) || {};
           meshNodes.set(nodeId, {
             ...existing,
@@ -525,6 +560,10 @@ wss.on("connection", (ws, req) => {
         }
 
         case "HEARTBEAT": {
+          if (!registered) {
+            ws.send(JSON.stringify({ type: "ERROR", error: "not registered" }));
+            break;
+          }
           if (nodeId && meshNodes.has(nodeId)) {
             const node = meshNodes.get(nodeId);
             node.status = msg.status || "healthy";
@@ -537,6 +576,10 @@ wss.on("connection", (ws, req) => {
         }
 
         case "SIGNAL": {
+          if (!registered) {
+            ws.send(JSON.stringify({ type: "ERROR", error: "not registered" }));
+            break;
+          }
           // Node is forwarding a signal through the mesh
           const result = routeSignal({ ...msg.signal, sourceId: nodeId || msg.signal?.sourceId });
           ws.send(JSON.stringify({ type: "SIGNAL_ROUTED", ...result }));
